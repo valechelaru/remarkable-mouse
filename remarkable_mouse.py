@@ -1,589 +1,588 @@
 #!/usr/bin/env python3
 """
-reMarkable Mouse - Virtual Mouse from reMarkable Tablet
+reMarkable Mouse - Virtual absolute pointer driven by a reMarkable tablet.
 
-This program connects to a reMarkable tablet via SSH and creates a virtual mouse
-input device on Linux desktops (Wayland/X11). It processes pen data from the reMarkable
-and translates it into Linux mouse events with hover detection and pressure sensitivity.
+Connects to a reMarkable tablet over SSH, reads the pen digitizer, and feeds a
+virtual absolute pointer device into the Linux desktop. The device is the same
+shape as a QEMU/VirtualBox "usb-tablet" (absolute X/Y + mouse buttons), which
+Wayland and X11 both treat reliably as a cursor. Because it is absolute, the
+cursor maps 1:1 to the tablet surface with no pointer acceleration - which
+makes it usable for drawing.
 
-Features:
-- Hover detection (pen movement without touching surface)
-- Click detection when pen touches the surface (pressure > 0)
-- Pressure sensitivity support
-- Configurable mouse sensitivity
-- Support for reMarkable 1.0 and 2.0
-- Proper aspect ratio scaling
-- Works with Wayland and X11 desktop environments
-- Default flipped orientation (180 degrees) with option to restore original
+Highlights:
+- One multiplexed SSH connection per session (password entered once).
+- Stops `xochitl` on the tablet while running, restarts it on exit.
+- Batches pen samples per SYN_REPORT for clean, jitter-free cursor updates.
+- Absolute X/Y; pen touch = left click, pen-button + touch = right click.
+- Buffered SSH reads for low overhead at high sample rates.
+- Auto-reconnect if the stream drops; graceful Ctrl+C shutdown.
 
 Requirements:
-- Linux with Wayland or X11 display server (tested under Ubuntu)
-- python3-evdev system package (install with: sudo apt install python3-evdev)
-- SSH access to reMarkable tablet
-- Root privileges to create input devices (or proper udev rules)
+- Linux with Wayland or X11 (tested on Ubuntu).
+- python3-evdev  (sudo apt install python3-evdev)
+- SSH access to the reMarkable; run this script with sudo (needs /dev/uinput).
 
 Usage:
-    python3 remarkable_mouse.py [--host REMARKABLE_IP] [--remarkable-version VERSION] [--flip]
-    
-Note: Default orientation is now flipped 180 degrees. Use --flip/-f to restore original orientation.
+    sudo python3 remarkable_mouse.py [--host root@10.11.99.1] [--rotate 90]
+                                     [--stretch] [--area 0.6] [--smoothing 0.5]
+                                     [--no-xochitl] [-v]
 """
 
-import asyncio
+from __future__ import annotations
+
 import argparse
+import asyncio
+import logging
 import os
+import re
 import signal
 import struct
 import subprocess
 import sys
 from typing import Optional, Tuple
 
-# Import evdev with error handling
 try:
-    import evdev
-    from evdev import UInput
-    from evdev import ecodes
-    from evdev import AbsInfo
+    from evdev import AbsInfo, UInput, ecodes
 except ImportError:
-    print("ERROR: python3-evdev library is required. Install with:")
-    print("sudo apt install python3-evdev")
+    print("ERROR: python3-evdev is required. Install with:")
+    print("    sudo apt install python3-evdev")
     sys.exit(1)
 
 
+log = logging.getLogger("remarkable_mouse")
+
+# Linux input_event layout on the reMarkable (32-bit userspace):
+#   struct timeval { long tv_sec; long tv_usec; }  -> 2 x 4 bytes
+#   __u16 type; __u16 code; __s32 value
+_EVENT_FORMAT = "<llHHi"
+_EVENT_SIZE = struct.calcsize(_EVENT_FORMAT)  # 16
+
+# evdev type/code constants used by the pen digitizer.
+_EV_SYN = 0x00
+_EV_KEY = 0x01
+_EV_ABS = 0x03
+_SYN_REPORT = 0x00
+_ABS_X = 0x00
+_ABS_Y = 0x01
+_ABS_PRESSURE = 0x18
+_BTN_STYLUS = 0x14B  # 331
+
+# reMarkable pen digitizer resolution (identical for rM1 and rM2).
+RM_WIDTH = 15725
+RM_HEIGHT = 20967
+
+_DEVICE_PATH = {1: "/dev/input/event0", 2: "/dev/input/event1"}
+
+
+class SSHSession:
+    """A single multiplexed SSH connection to the reMarkable.
+
+    Opens one ControlMaster connection - the user types the password once - and
+    every later command or stream reuses the shared socket without
+    re-authenticating.
+    """
+
+    def __init__(self, host: str, connect_timeout: int = 5) -> None:
+        self.host = host
+        self.connect_timeout = connect_timeout
+        safe_host = re.sub(r"[^A-Za-z0-9]", "_", host)
+        self.control_path = f"/tmp/rm-mouse-{os.getuid()}-{safe_host}.sock"
+        self._master_open = False
+
+    def _base_opts(self) -> list[str]:
+        return [
+            "-o", f"ControlPath={self.control_path}",
+            "-o", f"ConnectTimeout={self.connect_timeout}",
+            "-o", "StrictHostKeyChecking=no",
+        ]
+
+    def open(self) -> None:
+        """Open the master connection.
+
+        Runs synchronously with inherited stdio so the password prompt reaches
+        the terminal. `-f` makes ssh background itself after authentication.
+        """
+        # Drop any previous master / stale socket first.
+        subprocess.run(
+            ["ssh", "-O", "exit", *self._base_opts(), self.host],
+            capture_output=True,
+        )
+        if os.path.exists(self.control_path):
+            try:
+                os.unlink(self.control_path)
+            except OSError:
+                pass
+
+        log.info("Connecting to %s (enter the tablet password if prompted)...", self.host)
+        cmd = [
+            "ssh", "-M", "-N", "-f",
+            *self._base_opts(),
+            "-o", "ControlPersist=30",
+            "-o", "ServerAliveInterval=5",
+            "-o", "ServerAliveCountMax=3",
+            self.host,
+        ]
+        result = subprocess.run(cmd)
+        if result.returncode != 0:
+            raise ConnectionError(f"Failed to open SSH connection to {self.host}")
+
+        check = subprocess.run(
+            ["ssh", "-O", "check", *self._base_opts(), self.host],
+            capture_output=True,
+        )
+        if check.returncode != 0:
+            raise ConnectionError(f"SSH master connection to {self.host} is not alive")
+
+        self._master_open = True
+        log.info("SSH connection established (shared for the whole session).")
+
+    def run(self, remote_cmd: str, timeout: int = 10) -> subprocess.CompletedProcess:
+        """Run a one-shot command over the shared connection (no password)."""
+        return subprocess.run(
+            ["ssh", *self._base_opts(), self.host, remote_cmd],
+            capture_output=True, text=True, timeout=timeout,
+        )
+
+    async def stream(self, remote_cmd: str) -> asyncio.subprocess.Process:
+        """Start a long-running remote command; caller reads its stdout."""
+        return await asyncio.create_subprocess_exec(
+            "ssh", *self._base_opts(), self.host, remote_cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+
+    def close(self) -> None:
+        """Tear down the master connection."""
+        if not self._master_open:
+            return
+        subprocess.run(
+            ["ssh", "-O", "exit", *self._base_opts(), self.host],
+            capture_output=True,
+        )
+        self._master_open = False
+        log.info("SSH connection closed.")
+
+
 class RemarkableMouse:
-    def __init__(self, rm_host: str = "root@10.11.99.1", remarkable_version: int = 2, verbose: bool = False, flip_orientation: bool = False):
-        self.rm_host = rm_host
-        # reMarkable version: 1 for reMarkable 1.0, 2 for reMarkable 2.0, 3+ for future versions
-        if remarkable_version not in [1, 2]:
-            raise ValueError(f"Invalid reMarkable version: {remarkable_version}. Supported versions: 1, 2")
-        self.remarkable_version = remarkable_version
-        self.device_path: Optional[str] = None
+    """Reads the reMarkable pen and drives a virtual absolute pointer device."""
+
+    def __init__(
+        self,
+        host: str,
+        remarkable_version: int = 2,
+        rotate: int = 180,
+        stretch: bool = False,
+        area: float = 1.0,
+        manage_xochitl: bool = True,
+        smoothing: float = 0.0,
+    ) -> None:
+        if remarkable_version not in _DEVICE_PATH:
+            raise ValueError(
+                f"Invalid reMarkable version: {remarkable_version}. Supported: 1, 2"
+            )
+        if rotate not in (0, 90, 180, 270):
+            raise ValueError(f"Invalid rotation: {rotate}. Supported: 0, 90, 180, 270")
+        if not 0.0 < area <= 1.0:
+            raise ValueError(f"Invalid area: {area}. Must be in (0.0, 1.0]")
+        self.device_path = _DEVICE_PATH[remarkable_version]
+        self.rotate = rotate
+        self.stretch = stretch
+        self.area = area
+        self.manage_xochitl = manage_xochitl
+        self.smoothing = smoothing
+
+        self.ssh = SSHSession(host)
         self.uinput: Optional[UInput] = None
-        self.verbose = verbose
-        self.flip_orientation = flip_orientation
-        
-        # Stylus state
+
+        self.screen_width = 1920
+        self.screen_height = 1080
+        # Filled in by _compute_mapping(): logical tablet size after rotation,
+        # the active-area origin, per-axis scale, and centering offsets.
+        self._logical_w = RM_WIDTH
+        self._logical_h = RM_HEIGHT
+        self._area_x0 = 0.0
+        self._area_y0 = 0.0
+        self._scale_x = 1.0
+        self._scale_y = 1.0
+        self._offset_x = 0.0
+        self._offset_y = 0.0
+
+        # Pen state, accumulated between SYN_REPORT events.
         self.x = 0
         self.y = 0
         self.pressure = 0
-        self.is_touching = False
-        self.was_touching = False
-        
-        # Button state
-        self.button_pressed = False
-        self.was_button_pressed = False
-        
-        # Mouse state for relative movement
-        self.last_x = 0
-        self.last_y = 0
-        self.mouse_button_pressed = False
-        
-        # Mouse sensitivity and scaling
-        self.mouse_sensitivity = 1.0  # Adjustable sensitivity multiplier
-        self.uniform_scaling = True   # Use uniform scaling for both axes
-        
-        # reMarkable tablet coordinate system dimensions (standard for both versions)
-        self.rm_width = 15725  # reMarkable coordinate system width
-        self.rm_height = 20967  # reMarkable coordinate system height
-        
-        # Screen dimensions (auto-detected using xrandr)
-        self.screen_width = 1920
-        self.screen_height = 1080
-        
-        self._running = False
-        self._process: Optional[asyncio.subprocess.Process] = None
+        self.stylus_button = False
 
+        # Emitted state, used to send button transitions only on change.
+        self._button_down = False
+        self._held_button = ecodes.BTN_LEFT
 
-    def get_device_path(self) -> str:
-        """Get the input device path based on reMarkable version."""
-        if self.remarkable_version == 1:
-            return "/dev/input/event0"
-        elif self.remarkable_version == 2:
-            return "/dev/input/event1"
-        else:
-            # Future versions can be added here (version 3, 4, etc.)
-            raise NotImplementedError(f"Unsupported reMarkable version: {self.remarkable_version}. Currently supported: 1, 2")
+        # EMA smoothing state (screen-space).
+        self._sx_f: Optional[float] = None
+        self._sy_f: Optional[float] = None
 
-    def detect_screen_resolution(self) -> Tuple[int, int]:
-        """Auto-detect screen resolution using xrandr (works on X11 and Wayland)."""
+        self._xochitl_stopped = False
+        self._stop: Optional[asyncio.Event] = None
+
+    # -- setup / teardown ---------------------------------------------------
+
+    def setup(self) -> None:
+        """Open SSH, stop xochitl, and create the virtual device."""
+        self.ssh.open()
+        if self.manage_xochitl:
+            log.info("Stopping xochitl on the reMarkable...")
+            result = self.ssh.run("systemctl stop xochitl")
+            if result.returncode != 0:
+                log.warning("Could not stop xochitl: %s", result.stderr.strip())
+            else:
+                self._xochitl_stopped = True
+        self._create_virtual_device()
+
+    def teardown(self) -> None:
+        """Close the virtual device, restart xochitl, and close SSH."""
+        if self.uinput is not None:
+            try:
+                self.uinput.write(_EV_KEY, ecodes.BTN_LEFT, 0)
+                self.uinput.write(_EV_KEY, ecodes.BTN_RIGHT, 0)
+                self.uinput.syn()
+            except Exception:
+                pass
+            self.uinput.close()
+            self.uinput = None
+            log.info("Virtual device closed.")
+
+        if self._xochitl_stopped:
+            log.info("Restarting xochitl on the reMarkable...")
+            try:
+                result = self.ssh.run("systemctl start xochitl")
+                if result.returncode != 0:
+                    log.warning("Could not restart xochitl: %s", result.stderr.strip())
+            except Exception as exc:
+                log.warning("Could not restart xochitl: %s", exc)
+            self._xochitl_stopped = False
+
+        self.ssh.close()
+
+    def _detect_screen_resolution(self) -> Tuple[int, int]:
+        """Detect screen resolution via xrandr (works on X11 and XWayland)."""
         try:
             result = subprocess.run(
-                ["xrandr", "--current"],
-                capture_output=True,
-                text=True
+                ["xrandr", "--current"], capture_output=True, text=True, timeout=5
             )
-            
-            for line in result.stdout.split('\n'):
-                if '*' in line and '+' in line:
-                    # Parse line like "1920x1080     60.00*+  59.93"
-                    resolution = line.split()[0]
-                    width, height = map(int, resolution.split('x'))
-                    if self.verbose:
-                        print(f"Detected screen resolution: {width}x{height}")
+            for line in result.stdout.splitlines():
+                if "*" in line and "+" in line:
+                    width, height = map(int, line.split()[0].split("x"))
+                    log.debug("Detected screen resolution: %dx%d", width, height)
                     return width, height
-        except Exception as e:
-            if self.verbose:
-                print(f"Warning: Could not detect screen resolution: {e}")
-        
-        # Fallback to default
-        if self.verbose:
-            print(f"Using default resolution: {self.screen_width}x{self.screen_height}")
+        except Exception as exc:
+            log.debug("Could not detect screen resolution: %s", exc)
+        log.debug("Using default resolution: %dx%d", self.screen_width, self.screen_height)
         return self.screen_width, self.screen_height
 
-    def create_virtual_device(self):
-        """Create a virtual mouse/stylus input device with pressure sensitivity and hover detection."""
-        # Update screen dimensions
-        self.screen_width, self.screen_height = self.detect_screen_resolution()
-        
-        # Define capabilities for a pressure-sensitive mouse/stylus device
+    def _compute_mapping(self) -> None:
+        """Compute the transform from the tablet active area to the screen."""
+        # After a 90/270 rotation the tablet's width and height swap.
+        if self.rotate in (90, 270):
+            self._logical_w, self._logical_h = RM_HEIGHT, RM_WIDTH
+        else:
+            self._logical_w, self._logical_h = RM_WIDTH, RM_HEIGHT
+
+        # Active area: a centered sub-rectangle of the tablet. Using less than
+        # the full surface means a smaller hand movement covers the whole screen.
+        area_w = self._logical_w * self.area
+        area_h = self._logical_h * self.area
+        self._area_x0 = (self._logical_w - area_w) / 2
+        self._area_y0 = (self._logical_h - area_h) / 2
+
+        if self.stretch:
+            # Fill the whole screen; aspect ratio is not preserved.
+            self._scale_x = self.screen_width / area_w
+            self._scale_y = self.screen_height / area_h
+            self._offset_x = 0.0
+            self._offset_y = 0.0
+        else:
+            # Uniform scale, centered (letterboxed) on the screen.
+            scale = min(self.screen_width / area_w, self.screen_height / area_h)
+            self._scale_x = self._scale_y = scale
+            self._offset_x = (self.screen_width - area_w * scale) / 2
+            self._offset_y = (self.screen_height - area_h * scale) / 2
+
+        log.debug(
+            "Mapping: rotate=%d stretch=%s area=%.2f -> tablet rect %dx%d at (%d, %d)",
+            self.rotate, self.stretch, self.area,
+            int(area_w), int(area_h), int(self._area_x0), int(self._area_y0),
+        )
+
+    def _create_virtual_device(self) -> None:
+        """Create the virtual absolute pointer (QEMU usb-tablet shape)."""
+        self.screen_width, self.screen_height = self._detect_screen_resolution()
+        self._compute_mapping()
+
+        # Absolute X/Y plus mouse buttons, with no BTN_TOOL_* keys: libinput
+        # classifies this as an absolute pointer (not a tablet), so Wayland
+        # compositors move the cursor with it without any per-device mapping.
         capabilities = {
-            ecodes.EV_KEY: [
-                ecodes.BTN_LEFT,        # Left mouse button
-                ecodes.BTN_RIGHT,       # Right mouse button
-                ecodes.BTN_MIDDLE,      # Middle mouse button
-                ecodes.BTN_STYLUS,      # Stylus button for right-click
-            ],
-            ecodes.EV_REL: [
-                ecodes.REL_X,           # Relative X movement
-                ecodes.REL_Y,           # Relative Y movement
-                ecodes.REL_WHEEL,       # Mouse wheel (we'll use this for pressure)
+            _EV_KEY: [ecodes.BTN_LEFT, ecodes.BTN_RIGHT, ecodes.BTN_MIDDLE],
+            _EV_ABS: [
+                (ecodes.ABS_X, AbsInfo(0, 0, self.screen_width - 1, 0, 0, 0)),
+                (ecodes.ABS_Y, AbsInfo(0, 0, self.screen_height - 1, 0, 0, 0)),
             ],
         }
-        
         try:
-            # Create a virtual mouse/stylus device
             self.uinput = UInput(
                 capabilities,
-                name='reMarkable Virtual Mouse',
-                vendor=0x1234,  # Generic vendor ID
-                product=0x5678,  # Generic product ID
+                name="reMarkable Virtual Mouse",
+                vendor=0x1234,
+                product=0x5678,
                 version=0x0001,
-                bustype=ecodes.BUS_VIRTUAL
+                bustype=ecodes.BUS_VIRTUAL,
             )
-            if self.verbose:
-                print("Virtual mouse/stylus device created successfully")
-                print(f"Device: {self.uinput.device.path}")
-        except Exception as e:
-            print(f"ERROR: Failed to create stylus device: {e}")
-            print("Trying fallback configuration...")
-            
-            # Fallback: Try simpler mouse-like device
-            try:
-                fallback_capabilities = {
-                    ecodes.EV_KEY: [ecodes.BTN_LEFT, ecodes.BTN_TOOL_PEN, ecodes.BTN_STYLUS],
-                    ecodes.EV_ABS: [
-                        (ecodes.ABS_X, AbsInfo(value=0, min=0, max=self.screen_width-1, fuzz=0, flat=0, resolution=0)),
-                        (ecodes.ABS_Y, AbsInfo(value=0, min=0, max=self.screen_height-1, fuzz=0, flat=0, resolution=0)),
-                    ],
-                }
-                
-                self.uinput = UInput(
-                    fallback_capabilities,
-                    name='reMarkable Mouse',
-                    bustype=ecodes.BUS_VIRTUAL
-                )
-                if self.verbose:
-                    print("Fallback virtual device created successfully")
-                    print(f"Device: {self.uinput.device.path}")
-                    print("Note: Using simplified mouse mode (no pressure sensitivity)")
-                
-            except Exception as e2:
-                print(f"ERROR: Failed to create fallback device: {e2}")
-                print("Please check:")
-                print("1. Running with sudo")
-                print("2. /dev/uinput exists and is accessible")
-                print("3. No conflicting input devices")
-                sys.exit(1)
+        except Exception as exc:
+            log.error("Failed to create virtual device: %s", exc)
+            log.error("Check that you are running as root and /dev/uinput exists.")
+            raise
 
-    def map_coordinates(self, rm_x: int, rm_y: int) -> Tuple[int, int]:
-        """Map reMarkable coordinates to screen coordinates with proper aspect ratio."""
-        # Apply orientation flipping - by default we flip (180 degree rotation)
-        # When --flip is used, we restore the original orientation
-        if not self.flip_orientation:  # Default behavior: flipped orientation
-            # Flip coordinates (180 degree rotation around center)
-            flipped_x = self.rm_width - rm_x
-            flipped_y = self.rm_height - rm_y
-        else:  # When --flip flag is used: original orientation
-            flipped_x = rm_x
-            flipped_y = rm_y
-        
-        # Calculate aspect ratios
-        rm_aspect = self.rm_width / self.rm_height  # reMarkable aspect ratio
-        screen_aspect = self.screen_width / self.screen_height  # Screen aspect ratio
-        
-        # Use uniform scaling to maintain aspect ratio
-        # Scale based on the limiting dimension
-        if rm_aspect > screen_aspect:
-            # reMarkable is wider relative to height, scale by width
-            scale = self.screen_width / self.rm_width
-            screen_x = int(flipped_x * scale)
-            screen_y = int(flipped_y * scale)
+        log.info("Virtual absolute pointer created: %s", self.uinput.device.path)
+
+    # -- coordinate mapping -------------------------------------------------
+
+    def _map_coordinates(self, rm_x: int, rm_y: int) -> Tuple[int, int]:
+        """Map reMarkable digitizer coordinates to screen pixels.
+
+        Rotate the raw point into the logical orientation, shift it relative to
+        the active-area origin, then scale and offset it onto the screen.
+        """
+        if self.rotate == 0:
+            lx, ly = rm_x, rm_y
+        elif self.rotate == 90:
+            lx, ly = RM_HEIGHT - rm_y, rm_x
+        elif self.rotate == 180:
+            lx, ly = RM_WIDTH - rm_x, RM_HEIGHT - rm_y
+        else:  # 270
+            lx, ly = rm_y, RM_WIDTH - rm_x
+
+        sx = int((lx - self._area_x0) * self._scale_x + self._offset_x)
+        sy = int((ly - self._area_y0) * self._scale_y + self._offset_y)
+        sx = max(0, min(sx, self.screen_width - 1))
+        sy = max(0, min(sy, self.screen_height - 1))
+        return sx, sy
+
+    def _apply_smoothing(self, sx: int, sy: int) -> Tuple[int, int]:
+        """Exponential moving average to damp digitizer jitter (opt-in)."""
+        a = self.smoothing
+        if self._sx_f is None:
+            self._sx_f, self._sy_f = float(sx), float(sy)
         else:
-            # reMarkable is taller relative to width, scale by height  
-            scale = self.screen_height / self.rm_height
-            screen_x = int(flipped_x * scale)
-            screen_y = int(flipped_y * scale)
-        
-        # Ensure coordinates are within bounds
-        screen_x = max(0, min(screen_x, self.screen_width - 1))
-        screen_y = max(0, min(screen_y, self.screen_height - 1))
-        
-        return screen_x, screen_y
+            self._sx_f = a * self._sx_f + (1.0 - a) * sx
+            self._sy_f = a * self._sy_f + (1.0 - a) * sy
+        return int(round(self._sx_f)), int(round(self._sy_f))
 
-    def calculate_relative_movement(self, current_x: int, current_y: int) -> Tuple[int, int]:
-        """Calculate relative movement with floating-point accumulation for smooth fine motion."""
-        # Apply coordinate flipping before calculating relative movement
-        if not self.flip_orientation:  # Default behavior: flipped orientation
-            flipped_current_x = self.rm_width - current_x
-            flipped_current_y = self.rm_height - current_y
-        else:  # When --flip flag is used: original orientation
-            flipped_current_x = current_x
-            flipped_current_y = current_y
-        
-        if not hasattr(self, 'last_x') or self.last_x == 0:
-            self.last_x = flipped_current_x
-            self.last_y = flipped_current_y
-            self._rel_x_accum = 0.0
-            self._rel_y_accum = 0.0
-            return 0, 0
+    # -- event handling -----------------------------------------------------
 
-        # Calculate raw movement in reMarkable coordinates (after flipping)
-        raw_rel_x = flipped_current_x - self.last_x
-        raw_rel_y = flipped_current_y - self.last_y
+    def _handle_event(self, etype: int, ecode: int, evalue: int) -> None:
+        """Accumulate one input event; emit a pointer update on SYN_REPORT."""
+        if etype == _EV_ABS:
+            if ecode == _ABS_X:
+                self.x = evalue
+            elif ecode == _ABS_Y:
+                self.y = evalue
+            elif ecode == _ABS_PRESSURE:
+                self.pressure = evalue
+        elif etype == _EV_KEY:
+            if ecode == _BTN_STYLUS:
+                self.stylus_button = evalue == 1
+        elif etype == _EV_SYN and ecode == _SYN_REPORT:
+            self._emit()
 
-        if self.uniform_scaling:
-            scale_x = self.screen_width / self.rm_width
-            scale_y = self.screen_height / self.rm_height
-            scale = min(scale_x, scale_y) * self.mouse_sensitivity
-            move_x = raw_rel_x * scale
-            move_y = raw_rel_y * scale
-        else:
-            scale_x = (self.screen_width / self.rm_width) * self.mouse_sensitivity
-            scale_y = (self.screen_height / self.rm_height) * self.mouse_sensitivity
-            move_x = raw_rel_x * scale_x
-            move_y = raw_rel_y * scale_y
-
-        # Accumulate fractional movement
-        if not hasattr(self, '_rel_x_accum'):
-            self._rel_x_accum = 0.0
-        if not hasattr(self, '_rel_y_accum'):
-            self._rel_y_accum = 0.0
-        self._rel_x_accum += move_x
-        self._rel_y_accum += move_y
-
-        rel_x = int(round(self._rel_x_accum))
-        rel_y = int(round(self._rel_y_accum))
-
-        # Remove the sent integer part, keep the fractional remainder
-        self._rel_x_accum -= rel_x
-        self._rel_y_accum -= rel_y
-
-        # Update last position (using flipped coordinates)
-        self.last_x = flipped_current_x
-        self.last_y = flipped_current_y
-
-        return rel_x, rel_y
-
-    def process_stylus_event(self, x: int, y: int, pressure: int):
-        """Process stylus event and send to virtual device."""
-        if not self.uinput:
+    def _emit(self) -> None:
+        """Emit exactly one batched pointer update (called per SYN_REPORT)."""
+        ui = self.uinput
+        if ui is None:
             return
-            
-        # Map coordinates
-        screen_x, screen_y = self.map_coordinates(x, y)
-        
-        # Update stylus state
-        self.x, self.y, self.pressure = x, y, pressure
-        self.was_touching = self.is_touching
-        self.is_touching = pressure > 0
-        
-        # Check if we have stylus capabilities or fallback to mouse mode
-        device_name = getattr(self.uinput, 'name', 'Unknown')
-        is_pen_mode = 'Pen' in device_name
-        
-        if is_pen_mode:
-            # Full stylus mode with hover detection
-            # Always send stylus tool presence (for hovering)
-            self.uinput.write(ecodes.EV_KEY, ecodes.BTN_TOOL_PEN, 1)
-            
-            # Send absolute position
-            self.uinput.write(ecodes.EV_ABS, ecodes.ABS_X, screen_x)
-            self.uinput.write(ecodes.EV_ABS, ecodes.ABS_Y, screen_y)
-            
-            # Send pressure if available
-            try:
-                self.uinput.write(ecodes.EV_ABS, ecodes.ABS_PRESSURE, pressure)
-            except:
-                pass  # Pressure might not be available in fallback mode
-            
-            # Handle touch events (clicks only when touching surface)
-            # Also send stylus button state for applications that can use it
-            if self.button_pressed != self.was_button_pressed:
-                self.uinput.write(ecodes.EV_KEY, ecodes.BTN_STYLUS, 1 if self.button_pressed else 0)
-            
-            if self.is_touching and not self.was_touching:
-                # Pen just touched the surface - start click
-                self.uinput.write(ecodes.EV_KEY, ecodes.BTN_TOUCH, 1)
-                if self.verbose:
-                    button_info = " (with button)" if self.button_pressed else ""
-                    print(f"Stylus DOWN{button_info} at ({screen_x}, {screen_y}) pressure: {pressure}")
-            elif not self.is_touching and self.was_touching:
-                # Pen lifted from surface - end click
-                self.uinput.write(ecodes.EV_KEY, ecodes.BTN_TOUCH, 0)
-                if self.verbose:
-                    print(f"Stylus UP at ({screen_x}, {screen_y})")
-            elif self.is_touching:
-                # Pen dragging on surface
-                if self.verbose:
-                    button_info = " (with button)" if self.button_pressed else ""
-                    print(f"Stylus DRAG{button_info} at ({screen_x}, {screen_y}) pressure: {pressure}")
-            else:
-                # Pen hovering above surface
-                if self.verbose:
-                    button_info = " (with button)" if self.button_pressed else ""
-                    print(f"Stylus HOVER{button_info} at ({screen_x}, {screen_y})")
-        else:
-            # Mouse mode with relative movement
-            # Calculate relative movement with proper scaling
-            rel_x, rel_y = self.calculate_relative_movement(x, y)
-            
-            # Send movement events whenever the stylus moves (hovering or touching)
-            if rel_x != 0 or rel_y != 0:
-                self.uinput.write(ecodes.EV_REL, ecodes.REL_X, rel_x)
-                self.uinput.write(ecodes.EV_REL, ecodes.REL_Y, rel_y)
-            
-            # Handle mouse clicks (only when touching surface)
-            # Determine which mouse button to use based on stylus button state
-            mouse_button = ecodes.BTN_RIGHT if self.button_pressed else ecodes.BTN_LEFT
-            button_name = "RIGHT" if self.button_pressed else "LEFT"
-            
-            if self.is_touching and not self.was_touching:
-                # Start click
-                self.uinput.write(ecodes.EV_KEY, mouse_button, 1)
-                self.mouse_button_pressed = True
-                if self.verbose:
-                    print(f"Mouse {button_name} DOWN at ({screen_x}, {screen_y}) pressure: {pressure}")
-            elif not self.is_touching and self.was_touching:
-                # End click - use the button that was active when click started
-                # For simplicity, release both buttons to handle button state changes during click
-                if self.mouse_button_pressed:
-                    self.uinput.write(ecodes.EV_KEY, ecodes.BTN_LEFT, 0)
-                    self.uinput.write(ecodes.EV_KEY, ecodes.BTN_RIGHT, 0)
-                    self.mouse_button_pressed = False
-                if self.verbose:
-                    print(f"Mouse UP at ({screen_x}, {screen_y})")
-            elif self.is_touching:
-                # Handle button state changes during drag
-                if self.button_pressed != self.was_button_pressed and self.mouse_button_pressed:
-                    # Button state changed while dragging - switch button type
-                    # Release old button, press new button
-                    old_button = ecodes.BTN_LEFT if self.button_pressed else ecodes.BTN_RIGHT
-                    new_button = ecodes.BTN_RIGHT if self.button_pressed else ecodes.BTN_LEFT
-                    self.uinput.write(ecodes.EV_KEY, old_button, 0)
-                    self.uinput.write(ecodes.EV_KEY, new_button, 1)
-                    if self.verbose:
-                        new_button_name = "RIGHT" if self.button_pressed else "LEFT"
-                        print(f"Switched to {new_button_name} button during drag")
-                
-                # Dragging with button held
-                if self.verbose:
-                    print(f"Mouse {button_name} DRAG at ({screen_x}, {screen_y}) pressure: {pressure}")
-            else:
-                # Hovering - cursor moves but no click
-                if rel_x != 0 or rel_y != 0:
-                    if self.verbose:
-                        print(f"Mouse HOVER at ({screen_x}, {screen_y})")
-                    
-        # Synchronize the event
-        self.uinput.syn()
 
-    async def read_remarkable_data(self):
-        """Read pen/stylus data from reMarkable tablet via SSH connection."""
-        command = f"ssh -o ConnectTimeout=5 -o StrictHostKeyChecking=no {self.rm_host} cat {self.device_path}"
-        
-        if self.verbose:
-            print(f"Connecting to reMarkable at {self.rm_host}...")
-        
-        try:
-            self._process = await asyncio.create_subprocess_shell(
-                command,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE
+        sx, sy = self._map_coordinates(self.x, self.y)
+        if self.smoothing > 0.0:
+            sx, sy = self._apply_smoothing(sx, sy)
+
+        ui.write(_EV_ABS, ecodes.ABS_X, sx)
+        ui.write(_EV_ABS, ecodes.ABS_Y, sy)
+
+        # Pen touching the surface = button press. The pen-side button held
+        # at touch-down turns it into a right click. The button held when the
+        # click started is the one released, even if the side button changes
+        # mid-stroke.
+        touching = self.pressure > 0
+        if touching and not self._button_down:
+            self._held_button = (
+                ecodes.BTN_RIGHT if self.stylus_button else ecodes.BTN_LEFT
             )
-            
-            if self.verbose:
-                print("Connected! Move your stylus on the reMarkable tablet.")
-                print("Press Ctrl+C to stop.")
-            
-            # Read data in 16-byte chunks (reMarkable input event structure)
-            while self._running and self._process.returncode is None:
-                try:
-                    data = await asyncio.wait_for(self._process.stdout.read(16), timeout=1.0)
-                    
-                    if len(data) != 16:
-                        if len(data) == 0:
-                            if self.verbose:
-                                print("Connection closed by reMarkable")
-                            break
-                        continue
-                    
-                    # Parse reMarkable input event structure
-                    # Based on Linux input_event structure
-                    timestamp = data[0:8]  # struct timeval (8 bytes)
-                    type_code = data[8:10]  # __u16 type (2 bytes)
-                    code = data[10:12]     # __u16 code (2 bytes)
-                    value = data[12:16]    # __s32 value (4 bytes)
-                    
-                    # Unpack the values
-                    event_type = struct.unpack('<H', type_code)[0]
-                    event_code = struct.unpack('<H', code)[0]
-                    event_value = struct.unpack('<i', value)[0]
-                    
-                    # Process absolute position events (type 3)
-                    if event_type == 3:  # EV_ABS
-                        if event_code == 0:    # ABS_X
-                            self.x = event_value
-                            # Process stylus event on X coordinate update (for hovering)
-                            self.process_stylus_event(self.x, self.y, self.pressure)
-                        elif event_code == 1:  # ABS_Y
-                            self.y = event_value
-                            # Process stylus event on Y coordinate update (for hovering)
-                            self.process_stylus_event(self.x, self.y, self.pressure)
-                        elif event_code == 24: # ABS_PRESSURE
-                            self.pressure = event_value
-                            # Process stylus event on pressure update (for touching)
-                            self.process_stylus_event(self.x, self.y, self.pressure)
-                    
-                    # Process key events (type 1) for button presses
-                    elif event_type == 1:  # EV_KEY
-                        if event_code == 331:  # BTN_STYLUS (stylus button)
-                            self.was_button_pressed = self.button_pressed
-                            self.button_pressed = event_value == 1
-                            if self.verbose:
-                                button_state = "PRESSED" if self.button_pressed else "RELEASED"
-                                print(f"Stylus button {button_state}")
-                            # Process stylus event on button state change
-                            self.process_stylus_event(self.x, self.y, self.pressure)
-                
-                except asyncio.TimeoutError:
-                    # Timeout is normal, just continue
-                    continue
-                except Exception as e:
-                    if self.verbose:
-                        print(f"Error reading data: {e}")
-                    break
-                    
-        except Exception as e:
-            print(f"ERROR: Failed to connect to reMarkable: {e}")
-        finally:
-            if self._process:
-                self._process.kill()
-                await self._process.wait()
+            ui.write(_EV_KEY, self._held_button, 1)
+            self._button_down = True
+            log.debug(
+                "Pen DOWN (%s) at (%d, %d)",
+                "right" if self.stylus_button else "left", sx, sy,
+            )
+        elif not touching and self._button_down:
+            ui.write(_EV_KEY, self._held_button, 0)
+            self._button_down = False
+            log.debug("Pen UP at (%d, %d)", sx, sy)
 
-    async def run(self):
-        """Main run loop - connects to reMarkable and starts processing input events."""
-        self._running = True
-        
-        try:
-            # Setup device path based on reMarkable version
-            self.device_path = self.get_device_path()
-            
-            # Create virtual input device
-            self.create_virtual_device()
-            
-            # Start reading data
-            await self.read_remarkable_data()
-            
-        except KeyboardInterrupt:
-            print("\nShutting down...")
-        finally:
-            self.cleanup()
+        ui.syn()
 
-    def cleanup(self):
-        """Clean up resources and close virtual input device."""
-        self._running = False
-        
-        if self.uinput:
-            # Send stylus tool away event (if in stylus mode)
+    async def _process_stream(self, proc: asyncio.subprocess.Process) -> None:
+        """Read the SSH stdout stream and dispatch complete input events."""
+        assert proc.stdout is not None
+        buf = bytearray()
+        while not self._stop.is_set():
             try:
-                device_name = getattr(self.uinput, 'name', 'Unknown')
-                if 'Pen' in device_name:
-                    self.uinput.write(ecodes.EV_KEY, ecodes.BTN_TOOL_PEN, 0)
-                    self.uinput.syn()
-            except:
-                pass  # Ignore errors during cleanup
-            
-            self.uinput.close()
-            if self.verbose:
-                print("Virtual device closed")
+                chunk = await asyncio.wait_for(proc.stdout.read(4096), timeout=1.0)
+            except asyncio.TimeoutError:
+                continue
+            if not chunk:
+                if self._stop.is_set():
+                    # Expected: we asked the stream to stop.
+                    break
+                log.warning("reMarkable closed the connection.")
+                if proc.stderr is not None:
+                    try:
+                        raw = await asyncio.wait_for(proc.stderr.read(), timeout=1.0)
+                        err = raw.decode(errors="replace").strip()
+                        if err:
+                            log.warning("Remote stderr: %s", err)
+                    except asyncio.TimeoutError:
+                        pass
+                break
+
+            buf.extend(chunk)
+            usable = len(buf) - (len(buf) % _EVENT_SIZE)
+            for offset in range(0, usable, _EVENT_SIZE):
+                etype, ecode, evalue = struct.unpack_from(
+                    _EVENT_FORMAT, buf, offset
+                )[2:]
+                self._handle_event(etype, ecode, evalue)
+            del buf[:usable]
+
+    # -- main loop ----------------------------------------------------------
+
+    def _request_stop(self) -> None:
+        if self._stop is not None and not self._stop.is_set():
+            log.info("Shutting down...")
+            self._stop.set()
+
+    async def stream_forever(self) -> None:
+        """Stream pen input, reconnecting automatically until asked to stop."""
+        self._stop = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            loop.add_signal_handler(sig, self._request_stop)
+
+        remote_cmd = f"cat {self.device_path}"
+        while not self._stop.is_set():
+            proc = await self.ssh.stream(remote_cmd)
+            log.info("Streaming pen input - move the stylus. Press Ctrl+C to stop.")
+            try:
+                await self._process_stream(proc)
+            finally:
+                if proc.returncode is None:
+                    proc.terminate()
+                    try:
+                        await asyncio.wait_for(proc.wait(), timeout=2.0)
+                    except asyncio.TimeoutError:
+                        proc.kill()
+                        await proc.wait()
+
+            if self._stop.is_set():
+                break
+            log.info("Stream ended; reconnecting in 2s...")
+            try:
+                await asyncio.wait_for(self._stop.wait(), timeout=2.0)
+            except asyncio.TimeoutError:
+                pass
 
 
-def signal_handler(signum, frame, mouse_instance):
-    """Handle Ctrl+C gracefully."""
-    print("\nReceived interrupt signal...")
-    mouse_instance.cleanup()
-    sys.exit(0)
-
-
-async def main():
-    parser = argparse.ArgumentParser(description='reMarkable Mouse - Virtual Mouse from reMarkable Tablet')
-    parser.add_argument(
-        '--host', 
-        default='root@10.11.99.1',
-        help='reMarkable SSH host (default: root@10.11.99.1)'
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="reMarkable Mouse - virtual absolute pointer from a reMarkable tablet"
     )
     parser.add_argument(
-        '--sensitivity', '-s',
-        type=float,
-        default=1.0,
-        help='Mouse sensitivity multiplier (default: 1.0)'
+        "--host", default="root@10.11.99.1",
+        help="reMarkable SSH host (default: root@10.11.99.1)",
     )
     parser.add_argument(
-        '--no-uniform-scaling',
-        action='store_true',
-        help='Disable uniform scaling (may cause distortion but covers full screen)'
+        "--remarkable-version", type=int, choices=[1, 2], default=2,
+        help="reMarkable version: 1 or 2 (default: 2)",
     )
     parser.add_argument(
-        '--remarkable-version',
-        type=int,
-        choices=[1, 2],
-        default=2,
-        help='reMarkable version: 1 for reMarkable 1.0, 2 for reMarkable 2.0 (default: 2)'
+        "--rotate", "-r", type=int, choices=[0, 90, 180, 270], default=180,
+        help="Rotate the tablet mapping clockwise, in degrees (default: 180). "
+             "Use 90 or 270 for landscape / Type Folio use.",
     )
     parser.add_argument(
-        '--flip', '-f',
-        action='store_true',
-        help='Flip orientation to original (default is now flipped 180 degrees)'
+        "--stretch", action="store_true",
+        help="Stretch the tablet to fill the whole screen (ignores aspect ratio)",
     )
     parser.add_argument(
-        '--verbose', '-v',
-        action='store_true',
-        help='Enable verbose output'
+        "--area", type=float, default=1.0, metavar="FRACTION",
+        help="Fraction of the tablet surface to use, centered (default: 1.0 = "
+             "whole tablet; e.g. 0.5 = the middle half, so less hand movement)",
     )
-    
+    parser.add_argument(
+        "--smoothing", type=float, default=0.0, metavar="FACTOR",
+        help="EMA smoothing factor 0.0-0.95 (0 = off; higher = smoother but more lag)",
+    )
+    parser.add_argument(
+        "--no-xochitl", action="store_true",
+        help="Do not stop/start xochitl on the tablet while running",
+    )
+    parser.add_argument(
+        "--verbose", "-v", action="store_true",
+        help="Enable verbose (debug) output",
+    )
     args = parser.parse_args()
-    
-    # Check if running as root
+    if not 0.0 <= args.smoothing < 1.0:
+        parser.error("--smoothing must be in the range [0.0, 1.0)")
+    if not 0.0 < args.area <= 1.0:
+        parser.error("--area must be in the range (0.0, 1.0]")
+    return args
+
+
+def main() -> None:
+    args = parse_args()
+    logging.basicConfig(
+        level=logging.DEBUG if args.verbose else logging.INFO,
+        format="%(message)s",
+    )
+
+    print("reMarkable Mouse - Virtual Mouse from reMarkable Tablet")
+    print("===================================================================")
+
     if os.geteuid() != 0:
-        print("WARNING: Not running as root. You may need sudo for virtual device creation.")
-    
-    # Create and run the virtual mouse/stylus
-    mouse = RemarkableMouse(args.host, getattr(args, 'remarkable_version'), verbose=args.verbose, flip_orientation=args.flip)
-    mouse.mouse_sensitivity = args.sensitivity
-    mouse.uniform_scaling = not args.no_uniform_scaling
-    
-    if args.verbose:
-        print(f"Mouse sensitivity: {mouse.mouse_sensitivity}")
-        print(f"Uniform scaling: {mouse.uniform_scaling}")
-        orientation = "original" if args.flip else "flipped (default)"
-        print(f"Orientation: {orientation}")
-    
-    # Setup signal handler for graceful shutdown
-    signal.signal(signal.SIGINT, lambda s, f: signal_handler(s, f, mouse))
-    
-    await mouse.run()
+        log.warning(
+            "Not running as root - creating the virtual device will likely fail. "
+            "Re-run with sudo."
+        )
+
+    mouse = RemarkableMouse(
+        host=args.host,
+        remarkable_version=args.remarkable_version,
+        rotate=args.rotate,
+        stretch=args.stretch,
+        area=args.area,
+        manage_xochitl=not args.no_xochitl,
+        smoothing=args.smoothing,
+    )
+
+    try:
+        mouse.setup()
+        asyncio.run(mouse.stream_forever())
+    except KeyboardInterrupt:
+        pass
+    except (ConnectionError, OSError, ValueError) as exc:
+        log.error("%s", exc)
+        sys.exit(1)
+    finally:
+        mouse.teardown()
 
 
 if __name__ == "__main__":
-    print("reMarkable Mouse - Virtual Mouse from reMarkable Tablet")
-    print("===================================================================")
-    asyncio.run(main())
+    main()
